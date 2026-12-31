@@ -1,4 +1,12 @@
-import type { ICompanionClient, CompanionPacket } from "./core";
+import type {
+	CompanionAction,
+	CompanionClientOptions,
+	CompanionCommandPacket,
+	CompanionHttpClient,
+	CompanionResponsePacket,
+	ICompanionClient,
+} from "./core";
+import { SystemModule } from "./modules/system";
 import { TTSModule } from "./modules/tts";
 import { STTModule } from "./modules/stt";
 import { MemoryModule } from "./modules/memory";
@@ -6,9 +14,25 @@ import { InputModule } from "./modules/input";
 import { MediaModule } from "./modules/media";
 import { SoundboardModule } from "./modules/soundboard";
 import { TwitchModule } from "./modules/twitch";
+import { DesignerModule } from "./modules/designer";
+
+interface PendingRequest {
+	resolve: (data: any) => void;
+	reject: (err: Error) => void;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+const DEFAULT_BACKOFF_MS = [1000, 2000, 5000, 15000];
+
+function createRequestId(): string {
+	if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+		return crypto.randomUUID();
+	}
+	return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 /**
- * Companion Library Client
+ * Companion Library Client (protocol version 1)
  */
 export class CompanionClient implements ICompanionClient {
 	ws: WebSocket | null = null;
@@ -16,6 +40,16 @@ export class CompanionClient implements ICompanionClient {
 	listeners: Map<string, Function[]> = new Map();
 	modules: Map<string, any> = new Map();
 
+	private pendingRequests: Map<string, PendingRequest> = new Map();
+	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private reconnectAttempt = 0;
+	private manualDisconnect = false;
+	private httpBaseUrl = 'http://localhost:19136';
+	private readonly defaultTimeoutMs: number;
+	private readonly autoReconnect: boolean;
+	private readonly backoffMs: number[];
+
+	public readonly System: SystemModule;
 	public readonly TTS: TTSModule;
 	public readonly STT: STTModule;
 	public readonly Memory: MemoryModule;
@@ -23,17 +57,66 @@ export class CompanionClient implements ICompanionClient {
 	public readonly Media: MediaModule;
 	public readonly Soundboard: SoundboardModule;
 	public readonly Twitch: TwitchModule;
+	public readonly Designer: DesignerModule;
+
+	public readonly http: CompanionHttpClient;
 
 	public readonly Core = {
 		connect: this.connect.bind(this),
+		disconnect: this.disconnect.bind(this),
 		on: this.on.bind(this),
 		off: this.off.bind(this),
 		send: this.send.bind(this),
+		request: this.request.bind(this),
 		reactive: this.reactive.bind(this),
-		renderList: this.renderList.bind(this)
+		renderList: this.renderList.bind(this),
 	};
 
-	constructor() {
+	constructor(options: CompanionClientOptions = {}) {
+		this.defaultTimeoutMs = options.requestTimeoutMs ?? 5000;
+		this.autoReconnect = options.reconnect ?? true;
+		this.backoffMs = options.reconnectBackoffMs?.length ? options.reconnectBackoffMs : DEFAULT_BACKOFF_MS;
+		if (options.httpUrl) {
+			this.httpBaseUrl = options.httpUrl.replace(/\/+$/, '');
+		}
+
+		this.http = {
+			setBaseUrl: (url: string) => {
+				this.httpBaseUrl = url.replace(/\/+$/, '');
+			},
+			health: async <T = unknown>() => {
+				const res = await fetch(`${this.httpBaseUrl}/api/v1/health`);
+				if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+				return (await res.json()) as T;
+			},
+			info: async <T = unknown>() => {
+				const res = await fetch(`${this.httpBaseUrl}/api/v1/info`);
+				if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+				return (await res.json()) as T;
+			},
+			command: async <T = unknown>(action: CompanionAction, payload?: unknown, timeoutMs?: number) => {
+				const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+				const timeout = timeoutMs ?? this.defaultTimeoutMs;
+				const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
+				try {
+					const res = await fetch(`${this.httpBaseUrl}/api/v1/command`, {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({ action, payload }),
+						signal: controller?.signal,
+					});
+					const json = (await res.json()) as CompanionResponsePacket<T>;
+					if (!json.ok) {
+						throw new Error(`[${json.error.code}] ${json.error.message}`);
+					}
+					return json.data as T;
+				} finally {
+					if (timer) clearTimeout(timer);
+				}
+			},
+		};
+
+		this.System = new SystemModule(this);
 		this.TTS = new TTSModule(this);
 		this.STT = new STTModule(this);
 		this.Memory = new MemoryModule(this);
@@ -41,7 +124,9 @@ export class CompanionClient implements ICompanionClient {
 		this.Media = new MediaModule(this);
 		this.Soundboard = new SoundboardModule(this);
 		this.Twitch = new TwitchModule(this);
+		this.Designer = new DesignerModule(this);
 
+		this.modules.set('System', this.System);
 		this.modules.set('TTS', this.TTS);
 		this.modules.set('STT', this.STT);
 		this.modules.set('Memory', this.Memory);
@@ -49,72 +134,119 @@ export class CompanionClient implements ICompanionClient {
 		this.modules.set('Media', this.Media);
 		this.modules.set('Soundboard', this.Soundboard);
 		this.modules.set('Twitch', this.Twitch);
+		this.modules.set('Designer', this.Designer);
 
-		// Proxy allows direct module access on the instance for legacy compatibility
 		return new Proxy(this, {
 			get: (target, prop: string | symbol) => {
 				if (prop in target) return (target as any)[prop];
 				if (typeof prop === 'string' && target.modules.has(prop)) return target.modules.get(prop);
 				return undefined;
-			}
+			},
 		});
 	}
 
-	/**
-	 * Connect to SAMMI WebSocket
-	 * @param url - The WebSocket URL to connect to
-	 */
 	connect(url: string) {
-		if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) && this.currentUrl === url) {
+		this.manualDisconnect = false;
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		if (
+			this.ws &&
+			(this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) &&
+			this.currentUrl === url
+		) {
 			return;
 		}
-
 		if (this.ws) {
-			this.ws.close();
+			const old = this.ws;
+			this.ws = null;
+			old.close();
 		}
 
 		this.currentUrl = url;
 		console.log(`[Companion] Connecting to ${url}...`);
 
-		this.ws = new WebSocket(url);
+		const socket = new WebSocket(url);
+		this.ws = socket;
 
-		this.ws.onopen = () => {
-			this._trigger('connected', {});
+		socket.onopen = () => {
+			if (this.ws !== socket) return;
+			this.reconnectAttempt = 0;
+			this._trigger('connected', { url });
 		};
 
-		this.ws.onmessage = (event) => {
+		socket.onmessage = (event) => {
+			if (this.ws !== socket) return;
 			try {
 				const packet = JSON.parse(event.data);
+				if (!packet || typeof packet !== 'object') return;
 
-				if (packet.type) {
-					this._trigger(packet.type, 'body' in packet ? packet.body : packet);
+				if (packet.kind === 'response' && typeof packet.id === 'string') {
+					const pending = this.pendingRequests.get(packet.id);
+					if (pending) {
+						clearTimeout(pending.timer);
+						this.pendingRequests.delete(packet.id);
+						if (packet.ok) {
+							pending.resolve(packet.data);
+						} else {
+							const msg = packet.error?.message || 'Companion command failed';
+							const code = packet.error?.code || 'ERR_UNKNOWN';
+							pending.reject(new Error(`[${code}] ${msg}`));
+						}
+					}
+					return;
 				}
+
+				if (packet.kind === 'event' && typeof packet.event === 'string') {
+					this._trigger(packet.event, packet.payload);
+					this._trigger('data', packet);
+					return;
+				}
+
 				this._trigger('data', packet);
 			} catch (e) {
 				console.warn('[Companion] Failed to parse WS message', e);
 			}
 		};
 
-		this.ws.onclose = (e) => {
-			if (this.ws !== e.target) return;
+		socket.onclose = () => {
+			if (this.ws !== socket) return;
+			this.ws = null;
+			this._rejectAllPending(new Error('WebSocket disconnected'));
 			this._trigger('disconnected', {});
-			setTimeout(() => {
-				if ((!this.ws || this.ws === e.target || this.ws.readyState === WebSocket.CLOSED) && this.currentUrl === url) {
-					this.connect(url);
-				}
-			}, 5000);
+
+			if (this.autoReconnect && !this.manualDisconnect && this.currentUrl === url) {
+				const delay = this.backoffMs[Math.min(this.reconnectAttempt, this.backoffMs.length - 1)] ?? 15000;
+				this.reconnectAttempt++;
+				this.reconnectTimer = setTimeout(() => {
+					this.reconnectTimer = null;
+					if (!this.manualDisconnect && this.currentUrl === url) {
+						this.connect(url);
+					}
+				}, delay);
+			}
 		};
 
-		this.ws.onerror = (event) => {
+		socket.onerror = (event) => {
 			console.error('[Companion] WebSocket Error', event);
 		};
 	}
 
-	/**
-	 * Register an event listener
-	 * @param event - The event name
-	 * @param callback - The callback function
-	 */
+	disconnect() {
+		this.manualDisconnect = true;
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		this._rejectAllPending(new Error('Client disconnected'));
+		if (this.ws) {
+			const old = this.ws;
+			this.ws = null;
+			old.close();
+		}
+	}
+
 	on(event: string, callback: Function) {
 		if (!this.listeners.has(event)) {
 			this.listeners.set(event, []);
@@ -122,61 +254,77 @@ export class CompanionClient implements ICompanionClient {
 		this.listeners.get(event)!.push(callback);
 	}
 
-	/**
-	 * Remove an event listener
-	 * @param event - The event name
-	 * @param callback - The callback function to remove
-	 */
 	off(event: string, callback: Function) {
-		if (!this.listeners.has(event)) return;
-		const callbacks = this.listeners.get(event)!;
+		const callbacks = this.listeners.get(event);
+		if (!callbacks) return;
 		const index = callbacks.indexOf(callback);
 		if (index !== -1) {
 			callbacks.splice(index, 1);
 		}
 	}
 
-	/**
-	 * Internal trigger for events
-	 * @param event - The event name
-	 * @param data - The event data
-	 */
 	private _trigger(event: string, data: any) {
 		const callbacks = this.listeners.get(event);
-		if (callbacks) {
-			callbacks.forEach(cb => {
-				try { cb(data); } catch (e) { console.error(`[Companion] Error in listener for ${event}:`, e); }
-			});
+		if (!callbacks) return;
+		for (const cb of callbacks) {
+			try {
+				cb(data);
+			} catch (e) {
+				console.error(`[Companion] Error in listener for ${event}:`, e);
+			}
 		}
 	}
 
-	/**
-	 * Send a message via WebSocket
-	 * @param type - The packet type
-	 * @param body - The packet body
-	 */
-	send(type: string, body: any) {
+	private _rejectAllPending(err: Error) {
+		for (const [id, pending] of this.pendingRequests.entries()) {
+			clearTimeout(pending.timer);
+			pending.reject(err);
+			this.pendingRequests.delete(id);
+		}
+	}
+
+	send(action: CompanionAction, payload?: unknown) {
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-			console.warn('[Companion] WebSocket not connected found, cannot send message');
+			console.warn('[Companion] WebSocket not connected, cannot send command:', action);
 			return;
 		}
-		const packet: CompanionPacket = {
+		const packet: CompanionCommandPacket = {
 			version: 1,
-			type: type,
-			body: body
+			kind: 'command',
+			action,
+			...(payload !== undefined ? { payload } : {}),
 		};
 		this.ws.send(JSON.stringify(packet));
 	}
 
-	/**
-	 * Create a reactive proxy for an object
-	 * @param data - The data to make reactive
-	 * @returns The reactive proxy
-	 */
+	request<T = unknown>(action: CompanionAction, payload?: unknown, timeoutMs?: number): Promise<T> {
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+			return Promise.reject(new Error('WebSocket is not connected'));
+		}
+		const id = createRequestId();
+		const timeout = timeoutMs ?? this.defaultTimeoutMs;
+		return new Promise<T>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				this.pendingRequests.delete(id);
+				reject(new Error(`Request timed out for action '${action}' after ${timeout}ms`));
+			}, timeout);
+			this.pendingRequests.set(id, { resolve, reject, timer });
+
+			const packet: CompanionCommandPacket = {
+				version: 1,
+				kind: 'command',
+				id,
+				action,
+				...(payload !== undefined ? { payload } : {}),
+			};
+			this.ws!.send(JSON.stringify(packet));
+		});
+	}
+
 	reactive(data: any): any {
 		const listeners = new Set<Function>();
 		const notify = () => {
-			listeners.forEach(cb => {
+			listeners.forEach((cb) => {
 				try { cb(); } catch (e) { console.error(e); }
 			});
 		};
@@ -191,7 +339,7 @@ export class CompanionClient implements ICompanionClient {
 				const result = Reflect.deleteProperty(target, prop);
 				notify();
 				return result;
-			}
+			},
 		};
 
 		const proxy = new Proxy(data, handler);
@@ -203,21 +351,14 @@ export class CompanionClient implements ICompanionClient {
 			},
 			enumerable: false,
 			writable: false,
-			configurable: false
+			configurable: false,
 		});
 
 		return proxy;
 	}
 
-	/**
-	 * Render a list in the DOM based on a template
-	 * @param elementId - The ID of the template element
-	 * @param list - The list data (can be reactive)
-	 */
 	renderList(elementId: string, list: any) {
 		if (!list || typeof list !== 'object') return;
-
-		// Note: This relies on browser DOM content
 		if (typeof document === 'undefined') return;
 
 		let anchor = document.getElementById(`repeat:${elementId}:anchor`) as Comment | HTMLElement | null;
@@ -226,21 +367,19 @@ export class CompanionClient implements ICompanionClient {
 		const templateEl = document.getElementById(elementId);
 		if (templateEl) {
 			const parent = templateEl.parentNode!;
-			anchor = document.createComment(`repeat:${elementId}:anchor`) as unknown as HTMLElement; // Casting comment to HTMLElement to satisfy TS for anchor variable or I should use Node
+			anchor = document.createComment(`repeat:${elementId}:anchor`) as unknown as HTMLElement;
 			parent.replaceChild(anchor, templateEl);
 			templateHtml = templateEl.outerHTML;
 			(anchor as any)._templateHtml = templateHtml;
 		} else if (anchor) {
 			templateHtml = (anchor as any)._templateHtml;
 		} else {
-			if (!templateHtml) {
-				const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT, null);
-				while (walker.nextNode()) {
-					if (walker.currentNode.nodeValue === `repeat:${elementId}:anchor`) {
-						anchor = walker.currentNode as unknown as HTMLElement;
-						templateHtml = (anchor as any)._templateHtml;
-						break;
-					}
+			const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT, null);
+			while (walker.nextNode()) {
+				if (walker.currentNode.nodeValue === `repeat:${elementId}:anchor`) {
+					anchor = walker.currentNode as unknown as HTMLElement;
+					templateHtml = (anchor as any)._templateHtml;
+					break;
 				}
 			}
 			if (!anchor) {
@@ -253,22 +392,15 @@ export class CompanionClient implements ICompanionClient {
 
 		const render = () => {
 			const items = Array.isArray(list) ? list : Object.values(list);
-			const getNestedValue = (obj: any, path: string) => {
-				return path.split('.').reduce((acc, part) => (acc && acc[part] !== undefined) ? acc[part] : undefined, obj);
-			};
+			const getNestedValue = (obj: any, path: string) =>
+				path.split('.').reduce((acc, part) => (acc && acc[part] !== undefined ? acc[part] : undefined), obj);
 
 			items.forEach((item: any, index: number) => {
 				const instanceId = `${elementId}-${index}`;
-				let existingEl = document.getElementById(instanceId);
+				const existingEl = document.getElementById(instanceId);
 
-				let itemHtml = templateHtml;
-				itemHtml = itemHtml.replace(/\{\{([\w\.]+)\}\}/g, (match, path) => {
-					let val = undefined;
-					if (path === 'self') {
-						val = item;
-					} else {
-						val = getNestedValue(item, path);
-					}
+				const itemHtml = templateHtml.replace(/\{\{([\w.]+)\}\}/g, (_match, path: string) => {
+					const val = path === 'self' ? item : getNestedValue(item, path);
 					return val !== undefined ? String(val) : '';
 				});
 
@@ -280,27 +412,22 @@ export class CompanionClient implements ICompanionClient {
 					newNode.id = instanceId;
 					if (existingEl) {
 						existingEl.replaceWith(newNode);
+					} else if (index === 0) {
+						parent.insertBefore(newNode, anchor!.nextSibling);
 					} else {
-						if (index === 0) {
-							parent.insertBefore(newNode, anchor!.nextSibling);
+						const prevEl = document.getElementById(`${elementId}-${index - 1}`);
+						if (prevEl) {
+							parent.insertBefore(newNode, prevEl.nextSibling);
 						} else {
-							const prevId = `${elementId}-${index - 1}`;
-							const prevEl = document.getElementById(prevId);
-							if (prevEl) {
-								parent.insertBefore(newNode, prevEl.nextSibling);
-							} else {
-								parent.insertBefore(newNode, anchor!.nextSibling);
-							}
+							parent.insertBefore(newNode, anchor!.nextSibling);
 						}
 					}
 				}
 			});
 
-			// Remove extra items
 			let i = items.length;
 			while (true) {
-				const deadId = `${elementId}-${i}`;
-				const deadEl = document.getElementById(deadId);
+				const deadEl = document.getElementById(`${elementId}-${i}`);
 				if (deadEl) {
 					deadEl.remove();
 					i++;

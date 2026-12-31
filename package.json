@@ -1,10 +1,21 @@
 {
 	"name": "companion-libts",
-	"module": "index.ts",
+	"version": "0.1.18-alpha",
 	"type": "module",
+	"main": "./dist/index.mjs",
+	"module": "./dist/index.mjs",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.mjs"
+		},
+		"./browser": "./dist/companion-lib.js",
+		"./manifest": "./dist/api-manifest.json"
+	},
 	"scripts": {
 		"test": "echo \"Error: no test specified\" && exit 1",
-		"build": "vite build"
+		"build": "vite build && tsc && node scripts/generate-manifest.mjs"
 	},
 	"devDependencies": {
 		"@types/bun": "latest",

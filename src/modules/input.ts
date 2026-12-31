@@ -7,51 +7,33 @@ export class InputModule {
 		this.client = client;
 	}
 
-	/**
-	 * Listen for key press events
-	 * @param cb - Callback function
-	 */
+	/** Listen for key press events */
 	onKeyPress(cb: Function) {
-		this.client.on('keypress', cb);
+		this.client.on('input.keyPress', cb);
 	}
 
-	/**
-	 * Listen for key release events
-	 * @param cb - Callback function
-	 */
+	/** Listen for key release events */
 	onKeyRelease(cb: Function) {
-		this.client.on('keyrelease', cb);
+		this.client.on('input.keyRelease', cb);
 	}
 
-	/**
-	 * Listen for mouse press events
-	 * @param cb - Callback function
-	 */
+	/** Listen for mouse press events */
 	onMousePress(cb: Function) {
-		this.client.on('mousepress', cb);
+		this.client.on('input.mousePress', cb);
 	}
 
-	/**
-	 * Listen for mouse release events
-	 * @param cb - Callback function
-	 */
+	/** Listen for mouse release events */
 	onMouseRelease(cb: Function) {
-		this.client.on('mouserelease', cb);
+		this.client.on('input.mouseRelease', cb);
 	}
 
-	/**
-	 * Listen for mouse move events
-	 * @param cb - Callback function
-	 */
+	/** Listen for mouse move events */
 	onMouseMove(cb: Function) {
-		this.client.on('mousemove', cb);
+		this.client.on('input.mouseMove', cb);
 	}
 
-	/**
-	 * Listen for mouse scroll events
-	 * @param cb - Callback function
-	 */
+	/** Listen for mouse scroll events */
 	onMouseScroll(cb: Function) {
-		this.client.on('mousescroll', cb);
+		this.client.on('input.mouseScroll', cb);
 	}
 }

@@ -7,35 +7,23 @@ export class MediaModule {
 		this.client = client;
 	}
 
-	/**
-	 * Listen for song details (recognition)
-	 * @param cb - Callback function
-	 */
+	/** Listen for song details (recognition) */
 	onDetails(cb: Function) {
-		this.client.on('songreco_details', cb);
+		this.client.on('media.details', cb);
 	}
 
-	/**
-	 * Listen for song details (recognition)
-	 * @param cb - Callback function
-	 */
+	/** Listen for compound current/last/next lyric lines */
 	onLyricCompound(cb: Function) {
-		this.client.on('songreco_lyric_compound', cb);
+		this.client.on('media.lyricCompound', cb);
 	}
 
-	/**
-	 * Listen for song lyrics (full)
-	 * @param cb - Callback function
-	 */
+	/** Listen for full song lyrics */
 	onLyrics(cb: Function) {
-		this.client.on('songreco_lyrics', cb);
+		this.client.on('media.lyrics', cb);
 	}
 
-	/**
-	 * Listen for a single lyric line
-	 * @param cb - Callback function
-	 */
+	/** Listen for a single lyric line */
 	onLyric(cb: Function) {
-		this.client.on('songreco_lyric', cb);
+		this.client.on('media.lyric', cb);
 	}
 }
